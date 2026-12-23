@@ -3,11 +3,12 @@
 """
   bacnet-write.py
 
-  Writes a value to a specific BACnet point/object on a specific BACnet device using BAC0.
+  Reads or writes a value on a specific BACnet point/object of a BACnet device using BAC0.
 
   [Usage]
   python3 bacnet-write.py -i <DEVICE_IP> -o <OBJECT_TYPE:INSTANCE> -w <VALUE> [options]
   python3 bacnet-write.py -b <DEVICE_ID> -p <POINT_NAME> -w <VALUE> [options]
+  python3 bacnet-write.py -i <DEVICE_IP> -o <OBJECT_TYPE:INSTANCE> -r [options]
 """
 
 __author__ = "Francesco Anselmo"
@@ -359,6 +360,127 @@ def safe_read_property(bacnet, address, obj_type, obj_inst, prop_name):
         return None
 
 
+def _extract_priority_entry_value(entry):
+    """Extracts the effective value from a single BACnet priorityArray slot, or None if null."""
+    if entry is None:
+        return None
+
+    if hasattr(entry, "dict_contents") and callable(entry.dict_contents):
+        entry = entry.dict_contents()
+
+    if isinstance(entry, dict):
+        if not entry:
+            return None
+        for key, val in entry.items():
+            if str(key).lower() == "null":
+                continue
+            if val is not None:
+                return val
+        return None
+
+    if isinstance(entry, (tuple, list)) and len(entry) == 2:
+        tag, val = entry
+        if str(tag).lower() == "null" or val is None:
+            return None
+        return val
+
+    if isinstance(entry, str):
+        if entry.strip().lower() in ("", "null", "none"):
+            return None
+        return entry
+
+    return entry
+
+
+def parse_priority_array(priority_array):
+    """Parses a BACnet priorityArray into (active_priority, active_value, active_entries).
+
+    Returns (None, None, None) if priority_array is unavailable/unparseable.
+    Otherwise returns (active_priority, active_value, [(prio, val), ...]) where
+    active_priority is the lowest-numbered (highest-precedence) non-null slot (1..16),
+    or None if all 16 slots are null.
+    """
+    if priority_array is None:
+        return None, None, None
+
+    if isinstance(priority_array, (list, tuple)):
+        entries = list(priority_array)
+    elif hasattr(priority_array, "__iter__") and not isinstance(
+        priority_array, (str, bytes, dict)
+    ):
+        entries = list(priority_array)
+    else:
+        return None, None, None
+
+    # Raw bacpypes Array instances prepend the array length (16) at index 0.
+    if len(entries) == 17 and isinstance(entries[0], int) and entries[0] == 16:
+        entries = entries[1:]
+
+    active_entries = []
+    for idx, entry in enumerate(entries[:16], start=1):
+        val = _extract_priority_entry_value(entry)
+        if val is not None:
+            active_entries.append((idx, val))
+
+    if active_entries:
+        active_priority, active_value = active_entries[0]
+        return active_priority, active_value, active_entries
+    return None, None, active_entries
+
+
+def read_point_status(
+    bacnet,
+    device_address,
+    object_type,
+    object_instance,
+    property_name="presentValue",
+    device_id=None,
+    point_name=None,
+):
+    """Reads the current value, active priority, priorityArray, and metadata of a BACnet point."""
+    obj_type = normalize_object_type(object_type)
+    obj_inst = int(object_instance)
+
+    if not point_name:
+        point_name = safe_read_property(
+            bacnet, device_address, obj_type, obj_inst, "objectName"
+        )
+    units = safe_read_property(bacnet, device_address, obj_type, obj_inst, "units")
+    current_value = safe_read_property(
+        bacnet, device_address, obj_type, obj_inst, property_name
+    )
+    priority_array = safe_read_property(
+        bacnet, device_address, obj_type, obj_inst, "priorityArray"
+    )
+    relinquish_default = safe_read_property(
+        bacnet, device_address, obj_type, obj_inst, "relinquishDefault"
+    )
+
+    active_priority, _, active_entries = parse_priority_array(priority_array)
+
+    if active_entries is None:
+        priority_display = "N/A"
+    elif active_priority is not None:
+        priority_display = active_priority
+    else:
+        priority_display = "none (relinquishDefault)"
+
+    result = {
+        "device_address": device_address,
+        "device_id": device_id if device_id is not None else "",
+        "point_name": point_name if point_name is not None else "",
+        "object": f"{obj_type}:{obj_inst}",
+        "property": property_name,
+        "current_value": current_value,
+        "active_priority": priority_display,
+        "relinquish_default": (
+            relinquish_default if relinquish_default is not None else ""
+        ),
+        "units": units if units is not None else "",
+    }
+    return result, active_entries
+
+
 def write_point_value(
     bacnet,
     device_address,
@@ -425,7 +547,7 @@ def write_point_value(
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Write a value to a specific BACnet point on a target device using BAC0."
+        description="Read or write a value on a specific BACnet point of a target device using BAC0."
     )
     parser.add_argument(
         "-v",
@@ -469,11 +591,20 @@ def build_parser():
         default="",
         help="target BACnet point objectName (alternative to --object)",
     )
-    parser.add_argument(
+    action_group = parser.add_mutually_exclusive_group(required=True)
+    action_group.add_argument(
         "-w",
         "--value",
-        required=True,
+        default=None,
         help="value to write to the point (use 'null' or 'release' to relinquish a priority)",
+    )
+    action_group.add_argument(
+        "-r",
+        "--read",
+        "--check",
+        action="store_true",
+        default=False,
+        help="check (read) the current value and active priority of the point without writing",
     )
     parser.add_argument(
         "--priority",
@@ -558,19 +689,46 @@ def main(argv=None):
                 bacnet, device_address, device_id, args.point
             )
 
-        result = write_point_value(
-            bacnet=bacnet,
-            device_address=device_address,
-            object_type=obj_type,
-            object_instance=obj_inst,
-            value=args.value,
-            property_name=args.property,
-            priority=args.priority,
-            device_id=device_id,
-            point_name=resolved_point_name,
-        )
+        if args.read:
+            result, active_entries = read_point_status(
+                bacnet=bacnet,
+                device_address=device_address,
+                object_type=obj_type,
+                object_instance=obj_inst,
+                property_name=args.property,
+                device_id=device_id,
+                point_name=resolved_point_name,
+            )
+            print(tabulate([result], headers="keys", tablefmt="psql"))
+            if active_entries:
+                priority_rows = [
+                    {
+                        "priority": prio,
+                        "value": val,
+                        "active": "*" if idx == 0 else "",
+                    }
+                    for idx, (prio, val) in enumerate(active_entries)
+                ]
+                print("\nPriority Array (non-null entries):")
+                print(tabulate(priority_rows, headers="keys", tablefmt="psql"))
+            elif active_entries is not None:
+                print(
+                    "\nPriority Array: all 16 priority slots are null (using relinquishDefault)."
+                )
+        else:
+            result = write_point_value(
+                bacnet=bacnet,
+                device_address=device_address,
+                object_type=obj_type,
+                object_instance=obj_inst,
+                value=args.value,
+                property_name=args.property,
+                priority=args.priority,
+                device_id=device_id,
+                point_name=resolved_point_name,
+            )
 
-        print(tabulate([result], headers="keys", tablefmt="psql"))
+            print(tabulate([result], headers="keys", tablefmt="psql"))
     finally:
         if bacnet is not None:
             try:
@@ -583,8 +741,8 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\nWrite aborted by user.")
+        print("\nOperation aborted by user.")
         sys.exit(130)
     except Exception as e:
-        print(f"\nWrite encountered a fatal error: {e}")
+        print(f"\nOperation encountered a fatal error: {e}")
         sys.exit(1)

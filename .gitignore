@@ -5,3 +5,5 @@ test
 *.spec
 bacnet_devices
 scrap
+__pycache__/
+*.py[cod]

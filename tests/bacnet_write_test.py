@@ -172,6 +172,121 @@ class TestBacnetWrite(unittest.TestCase):
         )
         fake_bacnet.disconnect.assert_called_once()
 
+    def test_parse_priority_array_formats(self):
+        # Dict format (common in BAC0/bacpypes)
+        pa_dicts = [{"null": ()} for _ in range(16)]
+        pa_dicts[7] = {"real": 22.5}   # priority 8
+        pa_dicts[15] = {"real": 20.0}  # priority 16
+        prio, val, entries = bacnet_write.parse_priority_array(pa_dicts)
+        self.assertEqual(prio, 8)
+        self.assertEqual(val, 22.5)
+        self.assertEqual(entries, [(8, 22.5), (16, 20.0)])
+
+        # Tuple format
+        pa_tuples = [("null", ())] * 16
+        pa_tuples[0] = ("enumerated", 1)  # priority 1
+        prio, val, entries = bacnet_write.parse_priority_array(pa_tuples)
+        self.assertEqual(prio, 1)
+        self.assertEqual(val, 1)
+        self.assertEqual(entries, [(1, 1)])
+
+        # All null
+        pa_empty = [None] * 16
+        prio, val, entries = bacnet_write.parse_priority_array(pa_empty)
+        self.assertIsNone(prio)
+        self.assertIsNone(val)
+        self.assertEqual(entries, [])
+
+        # Unavailable (non-commandable object)
+        prio, val, entries = bacnet_write.parse_priority_array(None)
+        self.assertIsNone(prio)
+        self.assertIsNone(val)
+        self.assertIsNone(entries)
+
+    def test_read_point_status_with_active_priority(self):
+        fake_bacnet = mock.MagicMock()
+        pa = [{"null": ()} for _ in range(16)]
+        pa[7] = {"real": 21.5}   # priority 8
+        pa[11] = {"real": 19.0}  # priority 12
+
+        read_responses = {
+            "192.168.1.50 analogValue 1 objectName": "ZN_T_SP",
+            "192.168.1.50 analogValue 1 units": "degreesCelsius",
+            "192.168.1.50 analogValue 1 presentValue": 21.5,
+            "192.168.1.50 analogValue 1 priorityArray": pa,
+            "192.168.1.50 analogValue 1 relinquishDefault": 20.0,
+        }
+        fake_bacnet.read.side_effect = lambda cmd: read_responses.get(cmd)
+
+        res, active_entries = bacnet_write.read_point_status(
+            bacnet=fake_bacnet,
+            device_address="192.168.1.50",
+            object_type="av",
+            object_instance=1,
+            device_id=1234,
+        )
+
+        self.assertEqual(res["point_name"], "ZN_T_SP")
+        self.assertEqual(res["current_value"], 21.5)
+        self.assertEqual(res["active_priority"], 8)
+        self.assertEqual(res["relinquish_default"], 20.0)
+        self.assertEqual(res["units"], "degreesCelsius")
+        self.assertEqual(active_entries, [(8, 21.5), (12, 19.0)])
+        fake_bacnet.write.assert_not_called()
+
+    def test_read_point_status_non_commandable(self):
+        fake_bacnet = mock.MagicMock()
+        read_responses = {
+            "192.168.1.50 analogInput 2 objectName": "ZN_T",
+            "192.168.1.50 analogInput 2 units": "degreesCelsius",
+            "192.168.1.50 analogInput 2 presentValue": 22.1,
+            "192.168.1.50 analogInput 2 priorityArray": None,
+            "192.168.1.50 analogInput 2 relinquishDefault": None,
+        }
+        fake_bacnet.read.side_effect = lambda cmd: read_responses.get(cmd)
+
+        res, active_entries = bacnet_write.read_point_status(
+            bacnet=fake_bacnet,
+            device_address="192.168.1.50",
+            object_type="ai",
+            object_instance=2,
+            device_id=1234,
+        )
+
+        self.assertEqual(res["current_value"], 22.1)
+        self.assertEqual(res["active_priority"], "N/A")
+        self.assertIsNone(active_entries)
+
+    def test_main_check_mode_end_to_end(self):
+        fake_bacnet = mock.MagicMock()
+        fake_bacnet.devices = [("Controller_1", "VendorX", "192.168.1.50", 1234)]
+        pa = [{"null": ()} for _ in range(16)]
+        pa[7] = {"real": 23.0}
+        fake_bacnet.read.side_effect = [
+            "ZN_T_SP",
+            "degreesCelsius",
+            23.0,
+            pa,
+            20.0,
+        ]
+
+        with mock.patch.object(bacnet_write.BAC0, "lite", return_value=fake_bacnet):
+            bacnet_write.main(
+                [
+                    "-b",
+                    "1234",
+                    "-o",
+                    "analogValue:1",
+                    "--check",
+                ]
+            )
+
+        fake_bacnet.discover.assert_called_once_with(
+            global_broadcast=False, limits=(1234, 1234)
+        )
+        fake_bacnet.write.assert_not_called()
+        fake_bacnet.disconnect.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
