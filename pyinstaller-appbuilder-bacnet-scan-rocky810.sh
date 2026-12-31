@@ -15,6 +15,7 @@ cat >$TMP_DIR/build.sh <<-EOF
             cp -r /src/bacnet-scan.py /build
             # cp -r /src/bacnet-scan.spec /build
             cp -r /src/requirements.txt /build
+            cp -r /src/version.txt /build
             cd /build
             # apt update
             # apt install -y git
@@ -32,7 +33,7 @@ cat >$TMP_DIR/build.sh <<-EOF
             ls -la /usr/local/lib/python3.12/lib-dynload
             python3 --version
             python3 -m pandas
-            pyinstaller --onefile --hidden-import=pandas bacnet-scan.py
+            pyinstaller --onefile --hidden-import=pandas --add-data "version.txt:." bacnet-scan.py
             ls -la dist/*
             mv dist/bacnet-scan /tmp/bacnet-scan
 EOF

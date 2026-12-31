@@ -9,11 +9,60 @@
   python3 udmi-commissioning.py -p PROJECT_ID -s SUBSCRIPTION_ID -i POINTS_LIST_INPUT_FILE [options]
 """
 
+import os
+import sys
+
+
+def load_app_version(app_name, default="0.0", version_file=None):
+    """Loads the version for `app_name` from version.txt (supports PyInstaller bundles)."""
+    candidate_paths = []
+    if version_file:
+        candidate_paths.append(version_file)
+    else:
+        if getattr(sys, "frozen", False):
+            candidate_paths.append(
+                os.path.join(
+                    os.path.dirname(os.path.abspath(sys.executable)), "version.txt"
+                )
+            )
+            meipass = getattr(sys, "_MEIPASS", None)
+            if meipass:
+                candidate_paths.append(os.path.join(meipass, "version.txt"))
+        candidate_paths.append(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "version.txt")
+        )
+        candidate_paths.append(os.path.join(os.getcwd(), "version.txt"))
+
+    targets = {app_name.strip().lower(), f"{app_name.strip().lower()}.py"}
+    for path in candidate_paths:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                for raw_line in handle:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" in line:
+                        key, val = line.split("=", 1)
+                    elif ":" in line:
+                        key, val = line.split(":", 1)
+                    else:
+                        continue
+                    if key.strip().lower() in targets:
+                        cleaned_val = val.split("#", 1)[0].strip()
+                        if cleaned_val:
+                            return cleaned_val
+        except OSError:
+            continue
+    return default
+
+
 __author__ = "Francesco Anselmo"
 __copyright__ = "Copyright 2025"
 __credits__ = ["Francesco Anselmo"]
 __license__ = "MIT"
-__version__ = "0.41"
+__version__ = load_app_version("udmi-commissioning", default="0.41")
 __maintainer__ = "Francesco Anselmo"
 __email__ = "francesco.anselmo@gmail.com"
 __status__ = "Dev"
@@ -36,6 +85,13 @@ def show_title():
   f1 = Figlet(font='standard')
   print(f1.renderText('UDMI'))
   print(f1.renderText('commissioning'))
+  print("-" * 60)
+  print(f"Author:     {__author__}")
+  print(f"Copyright:  {__copyright__}")
+  print(f"License:    {__license__}")
+  print(f"Version:    {__version__}")
+  print(f"Status:     {__status__}")
+  print("-" * 60)
 
 def create_data(discovered_devices, network):
     devices = {}
@@ -186,6 +242,11 @@ def main():
     signal.signal(signal.SIGINT, sigint_handler)
 
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-v", "--verbose", action="store_true", default=False, help="increase the verbosity level")
     # parser.add_argument("-l", "--lite", action="store_true", default=False, help="run BAC0 in lite mode")

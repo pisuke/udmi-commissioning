@@ -15,6 +15,7 @@ cat >$TMP_DIR/build.sh <<-EOF
             cp -r /src/bacnet-write.py /build
             # cp -r /src/bacnet-write.spec /build
             cp -r /src/requirements.txt /build
+            cp -r /src/version.txt /build
             cd /build
             # apt update
             # apt install -y git
@@ -32,7 +33,7 @@ cat >$TMP_DIR/build.sh <<-EOF
             ls -la /usr/local/lib/python3.12/lib-dynload
             python3 --version
             python3 -m pandas
-            pyinstaller --onefile --hidden-import=pandas bacnet-write.py
+            pyinstaller --onefile --hidden-import=pandas --add-data "version.txt:." bacnet-write.py
             ls -la dist/*
             mv dist/bacnet-write /tmp/bacnet-write
 EOF

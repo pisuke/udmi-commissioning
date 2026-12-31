@@ -6,7 +6,7 @@ This repository provides a suite of Python utilities for discovering BACnet devi
 
 | Application | Description |
 | :--- | :--- |
-| [`bacnet-scan.py`](#bacnet-scanpy) | Discovers BACnet devices and enumerates their points on the local network, exporting device lists and point spreadsheets (`.xlsx`, `.xls`, `.ods`, `.csv`). |
+| [`bacnet-scan.py`](#bacnet-scanpy) | Discovers BACnet devices (locally or across VLANs via subnet/IP/BBMD) and enumerates their points, exporting device lists and point spreadsheets (`.xlsx`, `.xls`, `.ods`, `.csv`). |
 | [`bacnet-write.py`](#bacnet-writepy) | Reads (checks) the current value and active priority array of a specific BACnet point, or writes/relinquishes a value at an optional BACnet priority (1–16). |
 | [`udmi-commissioning.py`](#udmi-commissioningpy) | Compares local BACnet/Modbus field point values against UDMI telemetry messages received from GCP Pub/Sub and writes validation results to a spreadsheet. |
 | [`sheet2mangojson.py`](#sheet2mangojsonpy) | Converts BACnet scan spreadsheets (with BDNS/DBO cloud mappings) into Mango Automation JSON configuration files for BACnet Data Sources and UDMI Publishers (GUI and CLI). |
@@ -32,30 +32,70 @@ On Linux (Debian/Ubuntu), if you plan to use the graphical interface (Tkinter) o
 sudo apt install python3-tk
 ```
 
+### Versioning (`version.txt`)
+
+Each application's version is managed individually in [`version.txt`](version.txt):
+
+```ini
+bacnet-scan=0.46
+bacnet-write=0.45
+udmi-commissioning=0.41
+sheet2mangojson=0.41
+```
+
+Edit any line in `version.txt` to update that program's version independently (used in the startup banner, `--version` output, GUI window title, and PyInstaller `--onefile` builds). You can check any tool's version with:
+
+```bash
+./bacnet-scan.py --version
+./bacnet-write.py --version
+./udmi-commissioning.py --version
+./sheet2mangojson.py --version
+```
+
 ---
 
 ## `bacnet-scan.py`
 
-Discovers BACnet devices on the network and exports their device metadata and object/point lists into a spreadsheet (stored under `bacnet_devices/`). The exported spreadsheet can be used as input for `udmi-commissioning.py` and `sheet2mangojson.py`.
+Discovers BACnet devices on the local network or across routed VLANs and exports their device metadata and object/point lists into a spreadsheet (stored under `bacnet_devices/`). The exported spreadsheet can be used as input for `udmi-commissioning.py` and `sheet2mangojson.py`.
+
+For cross-VLAN scans where broadcast traffic (`Who-Is` / `I-Am` and directed broadcasts) is blocked by L3 routers, `bacnet-scan.py` combines unicast `Who-Is`, confirmed unicast wildcard `ReadProperty(device:4194303, objectIdentifier)`, and `Who-Is-Router-To-Network` probing (with optional BBMD foreign-device registration), followed by resilient unicast point enumeration with automatic fallbacks for non-segmented devices.
 
 ### Usage
+
+**Local BACnet scan:**
 
 ```bash
 ./bacnet-scan.py -x bacnet-scan-output.xlsx
 ```
 
-Specify the local BACnet IP interface if needed (for instance `192.168.1.100`):
+Specify the local BACnet IP interface if needed (for instance `192.168.1.100/24`):
 
 ```bash
-./bacnet-scan.py -x bacnet-scan-output.xlsx -a 192.168.1.100
+./bacnet-scan.py -x bacnet-scan-output.xlsx -a 192.168.1.100/24
 ```
 
-Scan a single device by IP or BACnet device ID, or perform a device-only Who-Is scan:
+**Cross-VLAN discovery by subnet, IP range, or device IP:**
 
 ```bash
-./bacnet-scan.py -i 192.168.1.50 -x single-device.xlsx
-./bacnet-scan.py -b 12345 -x device-12345.xlsx
-./bacnet-scan.py -d -g -x devices-only.xlsx
+# Scan an entire remote VLAN subnet (CIDR) and enumerate all discovered points
+./bacnet-scan.py -s 10.20.30.0/24 -x vlan30.xlsx
+
+# Scan multiple remote subnets or an IP range
+./bacnet-scan.py -s 10.20.30.0/24,10.20.40.0/24 -x multi-vlan.xlsx
+./bacnet-scan.py -s 10.20.30.1-50 -x vlan30-range.xlsx
+
+# Scan a specific device IP (or comma-separated IPs / custom port) across VLANs
+./bacnet-scan.py -i 10.20.30.40 -x device40.xlsx
+./bacnet-scan.py -i 10.20.30.40,10.20.30.41:47809 -x devices.xlsx
+
+# Scan a specific device IP when its BACnet Device ID is already known (bypasses broadcast discovery)
+./bacnet-scan.py -i 10.20.30.40 -b 12345 -x device-12345.xlsx
+
+# Register as a Foreign Device with a BBMD on a remote VLAN
+./bacnet-scan.py --bbmd 10.20.30.1:47808 -g -x bbmd-scan.xlsx
+
+# Device-only scan (skip point enumeration)
+./bacnet-scan.py -s 10.20.30.0/24 -d -x devices-only.xlsx
 ```
 
 ### Command Line Options
@@ -65,14 +105,18 @@ Scan a single device by IP or BACnet device ID, or perform a device-only Who-Is 
 | `-h`, `--help` | — | Show help message and exit. | — |
 | `-v`, `--verbose` | flag | Increase verbosity level. | `False` |
 | `-x`, `--export` | `<file>` | Output spreadsheet filename (`.xlsx`, `.xls`, `.ods`). | `bacnet-scan.xlsx` |
-| `-a`, `--address` | `<ip>` | IP address of the local BACnet interface. | `""` |
+| `-a`, `--address` | `<ip[/mask][:port]>` | IP address of the local BACnet interface. | `""` |
 | `-n`, `--networks` | `<list>` | Comma-separated list of target BACnet network numbers. | `""` |
-| `-b`, `--bacnetid` | `<id>` | Restrict the scan to a single device with this BACnet ID. | `""` |
+| `-b`, `--bacnetid` | `<id>` | Restrict the scan to a single device with this BACnet ID (can be combined with `-i` or `-s`). | `""` |
 | `-r`, `--range` | `<start,end>` | Restrict the scan to a BACnet device ID range. | `""` |
-| `-d`, `--deviceonly` | flag | Only execute a BACnet Who-Is device scan (skip point enumeration). | `False` |
+| `-d`, `--deviceonly` | flag | Only execute device discovery (skip point enumeration). | `False` |
 | `-g`, `--globalscan` | flag | Execute a global broadcast BACnet scan. | `False` |
-| `-s`, `--subnet_broadcast` | `<ip>` | Restrict the scan to a specific subnet broadcast address. | `""` |
-| `-i`, `--ip` | `<ip>` | Restrict the scan to a specific device with this IP address. | `""` |
+| `-s`, `--subnet`, `--subnet_broadcast` | `<cidr\|range\|ip>` | Target subnet(s) across VLANs in CIDR notation (`10.20.30.0/24`), IP range (`10.20.30.1-50`), or subnet broadcast (`10.20.30.255`, automatically falls back to `/24` unicast sweep if directed broadcast is blocked). | `""` |
+| `-i`, `--ip` | `<ip[:port],...>` | Target device IP address(es) across VLANs (single or comma-separated). | `""` |
+| `--port` | `<port>` | Default target BACnet/IP UDP port for `-s`, `-i`, and `--bbmd`. | `47808` |
+| `--bbmd` | `<ip[:port]>` | BBMD address to register as a BACnet Foreign Device across VLANs. | `""` |
+| `--bbmd-ttl` | `<sec>` | Foreign Device registration TTL in seconds when using `--bbmd`. | `900` |
+| `--timeout` | `<sec>` | Response wait timeout in seconds for cross-VLAN subnet/IP discovery. | `3.0` |
 | `-e`, `--exclude` | `<list>` | Comma-separated list of BACnet device IDs to exclude from the scan. | `""` |
 
 ### Output Example

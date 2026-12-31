@@ -1,0 +1,8 @@
+# Individual application versions for udmi-commissioning tools.
+# Edit any line below to change that application's version independently.
+# Format: <program-name>=<version>
+
+bacnet-scan=0.46
+bacnet-write=0.45
+udmi-commissioning=0.41
+sheet2mangojson=0.41

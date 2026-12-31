@@ -14,10 +14,11 @@ cat >$TMP_DIR/build.sh <<-EOF
             mkdir /build
             cp -r /src/sheet2mangojson.py /build
             cp -r /src/requirements.txt /build
+            cp -r /src/version.txt /build
             cd /build
             python3 -m pip install --upgrade pip
             python3 -m pip install -r requirements.txt
-            pyinstaller --onefile --hidden-import=pandas sheet2mangojson.py
+            pyinstaller --onefile --hidden-import=pandas --add-data "version.txt:." sheet2mangojson.py
             ls -la dist/*
             mv dist/sheet2mangojson /tmp/sheet2mangojson
 EOF
