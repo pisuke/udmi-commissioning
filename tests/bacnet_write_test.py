@@ -287,6 +287,220 @@ class TestBacnetWrite(unittest.TestCase):
         fake_bacnet.write.assert_not_called()
         fake_bacnet.disconnect.assert_called_once()
 
+    def test_cross_vlan_target_parsing_and_routed_address(self):
+        self.assertTrue(bacnet_write.is_routed_bacnet_address("2001:4"))
+        self.assertFalse(bacnet_write.is_routed_bacnet_address("10.20.30.40:47808"))
+        self.assertFalse(bacnet_write.is_routed_bacnet_address("10.20.30.40"))
+
+        parsed = bacnet_write.parse_target_spec("10.20.30.0/30, 2001:4")
+        self.assertEqual(
+            parsed["hosts"], [("10.20.30.1", 47808), ("10.20.30.2", 47808)]
+        )
+        self.assertEqual(parsed["broadcasts"], [("10.20.30.3", 47808)])
+        self.assertEqual(parsed["routed"], ["2001:4"])
+
+        self.assertFalse(bacnet_write.address_matches_target("10.0.0.10", "10.0.0.1"))
+        self.assertTrue(
+            bacnet_write.address_matches_target("10.0.0.1:47808", "10.0.0.1")
+        )
+
+    def test_main_list_devices_across_vlan_subnet_and_router(self):
+        fake_bacnet = mock.MagicMock()
+        fake_bacnet.devices = []
+        fake_bacnet.discoveredDevices = {("2001:5", 5005): {}}
+        fake_bacnet.readMultiple.side_effect = [
+            ["AHU_30", "VendorA", "Model1"],
+            ["VAV_MSTP_5", "VendorB", "Model2"],
+        ]
+
+        mock_probe = {
+            "devices": [("10.20.30.40", 3040)],
+            "routers": {"10.20.30.1": [2001]},
+            "unresolved_hosts": [],
+        }
+
+        with mock.patch.object(
+            bacnet_write, "discover_cross_vlan_targets", return_value=mock_probe
+        ), mock.patch.object(
+            bacnet_write.BAC0, "lite", return_value=fake_bacnet
+        ) as lite_fn, mock.patch.object(
+            bacnet_write.time, "sleep"
+        ):
+            bacnet_write.main(
+                [
+                    "-s",
+                    "10.20.30.0/24",
+                    "--bbmd",
+                    "10.20.30.1",
+                    "--list-devices",
+                ]
+            )
+
+        lite_fn.assert_called_once_with(
+            deviceId=4194300,
+            modelName="bacnet-write",
+            bbmdAddress="10.20.30.1:47808",
+            bbmdTTL=900,
+        )
+        fake_bacnet.whois_router_to_network.assert_called_once_with(
+            network=None, destination="10.20.30.1"
+        )
+        fake_bacnet.whois.assert_called_once_with("2001:*", global_broadcast=False)
+        fake_bacnet.write.assert_not_called()
+        fake_bacnet.disconnect.assert_called_once()
+
+    def test_main_list_points_across_vlan_with_index_object_list_fallback(self):
+        fake_bacnet = mock.MagicMock()
+        pa = [{"null": ()} for _ in range(16)]
+        pa[7] = {"real": 22.5}
+
+        def fake_read(cmd):
+            if cmd == "10.20.30.40 device 3040 objectList":
+                raise RuntimeError("SegmentationNotSupported")
+            responses = {
+                "10.20.30.40 device 3040 objectList 0": 3,
+                "10.20.30.40 device 3040 objectList 1": ("device", 3040),
+                "10.20.30.40 device 3040 objectList 2": ("analogValue", 1),
+                "10.20.30.40 device 3040 objectList 3": ("binaryOutput", 2),
+                "10.20.30.40 analogValue 1 objectName": "ZN_T_SP",
+                "10.20.30.40 analogValue 1 presentValue": 22.5,
+                "10.20.30.40 analogValue 1 description": "Zone Setpoint",
+                "10.20.30.40 analogValue 1 units": "degreesCelsius",
+                "10.20.30.40 analogValue 1 priorityArray": pa,
+                "10.20.30.40 binaryOutput 2 objectName": "FAN_CMD",
+            }
+            return responses.get(cmd)
+
+        fake_bacnet.read.side_effect = fake_read
+
+        mock_probe = {
+            "devices": [("10.20.30.40", 3040)],
+            "routers": {},
+            "unresolved_hosts": [],
+        }
+
+        with mock.patch.object(
+            bacnet_write, "discover_cross_vlan_targets", return_value=mock_probe
+        ), mock.patch.object(
+            bacnet_write.BAC0, "lite", return_value=fake_bacnet
+        ), mock.patch.object(
+            bacnet_write.BAC0,
+            "device",
+            side_effect=RuntimeError("SegmentationNotSupported"),
+        ):
+            bacnet_write.main(
+                [
+                    "-i",
+                    "10.20.30.40",
+                    "--list-points",
+                    "-p",
+                    "zn_t",
+                ]
+            )
+
+        fake_bacnet.write.assert_not_called()
+        fake_bacnet.disconnect.assert_called_once()
+
+    def test_main_actuate_across_vlan_subnet_and_point_name(self):
+        fake_bacnet = mock.MagicMock()
+
+        def fake_read(cmd):
+            if cmd == "10.20.30.40 device 3040 objectList":
+                raise RuntimeError("SegmentationNotSupported")
+            responses = {
+                "10.20.30.40 device 3040 objectList 0": 2,
+                "10.20.30.40 device 3040 objectList 1": ("device", 3040),
+                "10.20.30.40 device 3040 objectList 2": ("analogValue", 9),
+                "10.20.30.40 analogValue 9 objectName": "ZN_T_SP",
+                "10.20.30.40 analogValue 9 units": "degreesCelsius",
+                "10.20.30.40 analogValue 9 presentValue": 21.0,
+            }
+            return responses.get(cmd)
+
+        fake_bacnet.read.side_effect = fake_read
+
+        mock_probe = {
+            "devices": [("10.20.30.40", 3040)],
+            "routers": {},
+            "unresolved_hosts": [],
+        }
+
+        with mock.patch.object(
+            bacnet_write, "discover_cross_vlan_targets", return_value=mock_probe
+        ), mock.patch.object(
+            bacnet_write.BAC0, "lite", return_value=fake_bacnet
+        ), mock.patch.object(
+            bacnet_write.BAC0,
+            "device",
+            side_effect=RuntimeError("no model"),
+        ):
+            bacnet_write.main(
+                [
+                    "-s",
+                    "10.20.30.0/24",
+                    "-b",
+                    "3040",
+                    "-p",
+                    "ZN_T_SP",
+                    "-w",
+                    "23.5",
+                    "--priority",
+                    "8",
+                ]
+            )
+
+        fake_bacnet.write.assert_called_once_with(
+            "10.20.30.40 analogValue 9 presentValue 23.5 - 8"
+        )
+        fake_bacnet.disconnect.assert_called_once()
+
+    def test_main_actuate_routed_mstp_device_across_vlan_via_router(self):
+        fake_bacnet = mock.MagicMock()
+        fake_bacnet.read.side_effect = [
+            "VAV_DMPR_CMD",
+            "percent",
+            40.0,
+            75.0,
+        ]
+
+        mock_probe = {
+            "devices": [],
+            "routers": {"10.20.30.1": [2001]},
+            "unresolved_hosts": [],
+        }
+
+        with mock.patch.object(
+            bacnet_write, "discover_cross_vlan_targets", return_value=mock_probe
+        ), mock.patch.object(
+            bacnet_write.BAC0, "lite", return_value=fake_bacnet
+        ), mock.patch.object(
+            bacnet_write.time, "sleep"
+        ):
+            bacnet_write.main(
+                [
+                    "-i",
+                    "2001:4",
+                    "--router",
+                    "10.20.30.1",
+                    "-b",
+                    "5004",
+                    "-o",
+                    "ao:2",
+                    "-w",
+                    "75.0",
+                    "--priority",
+                    "8",
+                ]
+            )
+
+        fake_bacnet.whois_router_to_network.assert_called_once_with(
+            network=None, destination="10.20.30.1"
+        )
+        fake_bacnet.write.assert_called_once_with(
+            "2001:4 analogOutput 2 presentValue 75.0 - 8"
+        )
+        fake_bacnet.disconnect.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

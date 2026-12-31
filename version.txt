@@ -3,6 +3,6 @@
 # Format: <program-name>=<version>
 
 bacnet-scan=0.46
-bacnet-write=0.45
+bacnet-write=0.46
 udmi-commissioning=0.41
 sheet2mangojson=0.41

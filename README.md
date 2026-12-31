@@ -7,7 +7,7 @@ This repository provides a suite of Python utilities for discovering BACnet devi
 | Application | Description |
 | :--- | :--- |
 | [`bacnet-scan.py`](#bacnet-scanpy) | Discovers BACnet devices (locally or across VLANs via subnet/IP/BBMD) and enumerates their points, exporting device lists and point spreadsheets (`.xlsx`, `.xls`, `.ods`, `.csv`). |
-| [`bacnet-write.py`](#bacnet-writepy) | Reads (checks) the current value and active priority array of a specific BACnet point, or writes/relinquishes a value at an optional BACnet priority (1–16). |
+| [`bacnet-write.py`](#bacnet-writepy) | Discovers BACnet devices and points, reads (checks) current values & active priority arrays, and actuates (writes/relinquishes) points locally or across VLANs (subnet, IP, router, BBMD). |
 | [`udmi-commissioning.py`](#udmi-commissioningpy) | Compares local BACnet/Modbus field point values against UDMI telemetry messages received from GCP Pub/Sub and writes validation results to a spreadsheet. |
 | [`sheet2mangojson.py`](#sheet2mangojsonpy) | Converts BACnet scan spreadsheets (with BDNS/DBO cloud mappings) into Mango Automation JSON configuration files for BACnet Data Sources and UDMI Publishers (GUI and CLI). |
 
@@ -38,7 +38,7 @@ Each application's version is managed individually in [`version.txt`](version.tx
 
 ```ini
 bacnet-scan=0.46
-bacnet-write=0.45
+bacnet-write=0.46
 udmi-commissioning=0.41
 sheet2mangojson=0.41
 ```
@@ -127,38 +127,59 @@ Specify the local BACnet IP interface if needed (for instance `192.168.1.100/24`
 
 ## `bacnet-write.py`
 
-Reads (checks) or writes a value on a specific BACnet point/object of a target BACnet device using `BAC0`. Useful during commissioning to verify point values, inspect active BACnet priorities (`priorityArray` and `relinquishDefault`), test commandable overrides, and relinquish priorities.
+Discovers BACnet devices and points, checks current values and active priorities (`priorityArray` and `relinquishDefault`), and actuates (writes or relinquishes) points on BACnet devices — locally or across routed VLANs using `BAC0`.
+
+For cross-VLAN operation where broadcast traffic (`Who-Is` / `I-Am` and directed broadcasts) is blocked by L3 routers, `bacnet-write.py` combines unicast `Who-Is`, confirmed unicast wildcard `ReadProperty(device:4194303, objectIdentifier)`, `Who-Is-Router-To-Network` router discovery/registration (for MS/TP devices behind remote routers), optional BBMD foreign-device registration, and index-by-index `objectList` fallbacks for non-segmented devices.
 
 ### Usage
+
+**Discover devices and points across VLANs:**
+
+```bash
+# Discover all BACnet devices on a remote VLAN subnet (CIDR or IP range)
+./bacnet-write.py -s 10.20.30.0/24 --list-devices
+
+# Discover devices via a remote BBMD
+./bacnet-write.py --bbmd 10.20.30.1:47808 -g --list-devices
+
+# List all points (with values and active priorities) on a remote device
+./bacnet-write.py -i 10.20.30.40 --list-points
+
+# List points matching a substring filter on a device discovered by subnet + BACnet ID
+./bacnet-write.py -s 10.20.30.0/24 -b 12345 --list-points -p ZN_T
+```
 
 **Check the current value and active priority of a point:**
 
 ```bash
-# Check by device IP and object specification
-./bacnet-write.py -i 192.168.1.50 -o analogValue:1 -r
+# Check by device IP and object specification (works across VLANs via unicast)
+./bacnet-write.py -i 10.20.30.40 -o analogValue:1 -r
 
-# Check by BACnet device ID and point objectName
-./bacnet-write.py -b 12345 -p ZN_T_SP --check
+# Check by remote VLAN subnet, BACnet device ID, and point objectName
+./bacnet-write.py -s 10.20.30.0/24 -b 12345 -p ZN_T_SP --check
 ```
 
 When run with `-r` / `--read` / `--check`, the tool prints a summary table containing `current_value`, `active_priority` (the highest-precedence non-null slot 1–16, `none (relinquishDefault)`, or `N/A` for non-commandable objects), `relinquish_default`, and `units`, followed by a table of all non-null `priorityArray` slots.
 
-**Write a value to a point (with optional priority):**
+**Actuate (write) a value to a point across VLANs (with optional priority):**
 
 ```bash
-# Write 22.5 to analogValue:1 at priority 8
-./bacnet-write.py -i 192.168.1.50 -o av:1 -w 22.5 --priority 8
+# Write 22.5 to analogValue:1 on a remote VLAN IP at priority 8
+./bacnet-write.py -i 10.20.30.40 -o av:1 -w 22.5 --priority 8
 
-# Write 'active' to a binaryOutput by BACnet device ID and point name
-./bacnet-write.py -b 12345 -p Fan_Cmd -w active --priority 8
+# Discover device 12345 on remote VLAN 10.20.30.0/24, resolve point name, and write
+./bacnet-write.py -s 10.20.30.0/24 -b 12345 -p Fan_Cmd -w active --priority 8
+
+# Actuate a routed MS/TP device (2001:4) behind a BACnet router on another VLAN
+./bacnet-write.py -i 2001:4 --router 10.20.30.1 -o av:1 -w 21.5 --priority 8
 ```
 
 **Relinquish (release) a priority slot:**
 
 ```bash
-./bacnet-write.py -i 192.168.1.50 -o av:1 -w null --priority 8
+./bacnet-write.py -i 10.20.30.40 -o av:1 -w null --priority 8
 # or
-./bacnet-write.py -i 192.168.1.50 -o av:1 -w release --priority 8
+./bacnet-write.py -i 10.20.30.40 -o av:1 -w release --priority 8
 ```
 
 Supported object type shorthand aliases include `ai`, `ao`, `av`, `bi`, `bo`, `bv`, `msi`, `mso`, `msv`, and `csv` (as well as full camelCase names like `analogValue` or `binaryOutput`).
@@ -168,20 +189,28 @@ Supported object type shorthand aliases include `ai`, `ao`, `av`, `bi`, `bo`, `b
 | Flag | Argument | Description | Default |
 | :--- | :--- | :--- | :--- |
 | `-h`, `--help` | — | Show help message and exit. | — |
+| `--version` | — | Show program version and exit. | — |
 | `-v`, `--verbose` | flag | Increase verbosity level. | `False` |
-| `-a`, `--address` | `<ip>` | IP address of the local BACnet interface. | `""` |
-| `-i`, `--ip` | `<addr>` | IP or BACnet address of the target device (e.g. `192.168.1.50` or `2001:4`). | `""` |
+| `-a`, `--address` | `<ip[/mask][:port]>` | IP address of the local BACnet interface. | `""` |
+| `-i`, `--ip` | `<addr>` | IP[:port] or routed BACnet address of the target device (e.g. `10.20.30.40`, `10.20.30.40:47809`, or `2001:4`). | `""` |
 | `-b`, `--bacnetid` | `<id>` | BACnet device ID of the target device (e.g. `12345`). | `""` |
 | `-o`, `--object` | `<type:inst>` | Target BACnet object as `<objectType>:<instance>` (e.g. `analogValue:1`, `av:1`). | `""` |
 | `--instance` | `<num>` | Target BACnet object instance number (optional if included in `--object`). | `""` |
-| `-p`, `--point` | `<name>` | Target BACnet point `objectName` (alternative to `--object`). | `""` |
-| `-w`, `--value` | `<val>` | Value to write (use `null`/`release`/`relinquish` to clear a priority). Mutually exclusive with `-r`. | `None` |
-| `-r`, `--read`, `--check` | flag | Check (read) the current value and active priority without writing. Mutually exclusive with `-w`. | `False` |
+| `-p`, `--point` | `<name>` | Target BACnet point `objectName` (or case-insensitive substring filter with `--list-points`). | `""` |
+| `-w`, `--value` | `<val>` | Value to write (use `null`/`release`/`relinquish` to clear a priority). Mutually exclusive with `-r`, `--list-devices`, `--list-points`. | `None` |
+| `-r`, `--read`, `--check` | flag | Check (read) the current value and active priority without writing. | `False` |
+| `--list-devices`, `--discover-devices` | flag | Discover and list BACnet devices locally or across VLANs. | `False` |
+| `--list-points`, `--discover-points` | flag | Discover and list points on the target BACnet device across VLANs. | `False` |
 | `--priority` | `<1-16>` | BACnet write priority (1–16). | `None` |
 | `--property` | `<prop>` | BACnet property to read or write. | `presentValue` |
 | `-n`, `--networks` | `<list>` | Comma-separated target BACnet networks for device discovery. | `""` |
-| `-g`, `--globalscan` | flag | Use global broadcast when discovering target device by BACnet ID. | `False` |
-| `-s`, `--subnet_broadcast` | `<ip>` | Subnet broadcast address when discovering target device by BACnet ID. | `""` |
+| `-g`, `--globalscan` | flag | Use global broadcast when discovering target device(s). | `False` |
+| `-s`, `--subnet`, `--subnet_broadcast` | `<cidr\|range\|ip>` | Target subnet(s) across VLANs in CIDR notation (`10.20.30.0/24`), IP range (`10.20.30.1-50`), or subnet broadcast (`10.20.30.255`, with automatic `/24` unicast fallback). | `""` |
+| `--router` | `<ip[:port]>` | Remote VLAN BACnet/IP router IP[:port] for reaching routed MS/TP devices (e.g. `2001:4`). | `""` |
+| `--port` | `<port>` | Default target BACnet/IP UDP port for `-s`, `-i`, `--router`, and `--bbmd`. | `47808` |
+| `--bbmd` | `<ip[:port]>` | BBMD address to register as a BACnet Foreign Device across VLANs. | `""` |
+| `--bbmd-ttl` | `<sec>` | Foreign Device registration TTL in seconds when using `--bbmd`. | `900` |
+| `--timeout` | `<sec>` | Response wait timeout in seconds for cross-VLAN subnet/IP discovery. | `3.0` |
 
 ---
 
